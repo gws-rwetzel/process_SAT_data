@@ -1,0 +1,208 @@
+import csv
+import json
+from pathlib import Path
+from typing import Dict, Iterator, Tuple, List, Optional
+
+import pandas as pd
+
+# ====== CONFIG ======
+JSON_PATH = Path(r"C:\Users\rwetzel\Downloads\getGRN_Sales_Data_For_Export_2025-12-02-06-00.json")
+OUT_CSV   = JSON_PATH.with_suffix(".export.csv")
+OUT_XLSX  = JSON_PATH.with_suffix(".export.xlsx")
+
+# If your records live under a nested array, set a dot path like "data.result.rows".
+# Leave as None if the JSON is a top-level array: [ {...}, {...}, ... ]
+ARRAY_PATH: Optional[str] = None
+
+# Flattening
+SEP = "."               # key path separator
+STRINGIFY_LISTS = True  # do not explode arrays; store as JSON strings
+
+# CSV read/write chunking
+CSV_CHUNKSIZE = 250_000
+
+# Excel settings
+EXCEL_BASE_SHEET = "Data"
+EXCEL_MAX_ROWS   = 1_000_000  # keep under Excel's ~1,048,576 limit
+# =====================
+
+def open_skip_bom(p: Path):
+    f = p.open("rb")
+    if f.read(3) != b"\xef\xbb\xbf":
+        f.seek(0)
+    return f
+
+# Prefer ijson for large files
+try:
+    import ijson
+    HAS_IJSON = True
+except Exception:
+    HAS_IJSON = False
+
+def stream_records(path: Path) -> Iterator[Dict]:
+    """Stream dict records from either a top-level array or a nested array at ARRAY_PATH."""
+    if not HAS_IJSON:
+        # Fallback that still works for moderate files (loads to memory).
+        # For very large files, install ijson:  pip install ijson
+        with path.open("r", encoding="utf-8-sig", errors="replace") as f:
+            root = json.load(f)
+        if ARRAY_PATH:
+            cur = root
+            for part in ARRAY_PATH.split("."):
+                cur = (cur or {}).get(part, [])
+            for obj in cur:
+                if isinstance(obj, dict):
+                    yield obj
+        else:
+            for obj in root:
+                if isinstance(obj, dict):
+                    yield obj
+        return
+
+    prefix = "item" if not ARRAY_PATH else f"{ARRAY_PATH}.item"
+    with open_skip_bom(path) as f:
+        for obj in ijson.items(f, prefix):
+            if isinstance(obj, dict):
+                yield obj
+
+def stringify(v):
+    if isinstance(v, (list, dict)):
+        try:
+            return json.dumps(v, ensure_ascii=False)
+        except Exception:
+            return str(v)
+    return v
+
+def flatten(d: Dict, parent: str = "", sep: str = SEP) -> Dict:
+    out = {}
+    for k, v in (d or {}).items():
+        nk = f"{parent}{sep}{k}" if parent else k
+        if isinstance(v, dict):
+            out.update(flatten(v, nk, sep))
+        elif isinstance(v, list):
+            out[nk] = stringify(v) if STRINGIFY_LISTS else stringify(v)
+        else:
+            out[nk] = v
+    return out
+
+def make_unique_headers(headers: List[str]) -> Tuple[List[str], Dict[str, List[str]]]:
+    """
+    Ensure headers are unique. If duplicates exist, suffix with __1, __2, ...
+    Returns (unique_headers, mapping) where mapping[unique] = [original_paths_that_collided]
+    """
+    counts = {}
+    unique = []
+    collisions: Dict[str, List[str]] = {}
+    for h in headers:
+        if h not in counts:
+            counts[h] = 1
+            unique.append(h)
+            collisions[h] = [h]
+        else:
+            counts[h] += 1
+            new_h = f"{h}__{counts[h]-1}"
+            unique.append(new_h)
+            collisions.setdefault(h, [h]).append(new_h)
+    # Expand mapping so each unique name shows its collision group
+    reverse_map: Dict[str, List[str]] = {}
+    for base, col_list in collisions.items():
+        if len(col_list) > 1:
+            for col in col_list:
+                reverse_map[col] = col_list
+        else:
+            reverse_map[col_list[0]] = col_list
+    return unique, reverse_map
+
+def discover_headers_and_collisions(path: Path) -> Tuple[List[str], Dict[str, List[str]]]:
+    """Pass 1: union of flattened keys, then de-duplicate with suffixes if needed."""
+    cols_set = set()
+    for rec in stream_records(path):
+        cols_set.update(flatten(rec).keys())
+    base_headers = sorted(cols_set)
+    unique_headers, collision_map = make_unique_headers(base_headers)
+    return unique_headers, collision_map
+
+def write_csv(path: Path, headers: List[str], out_csv: Path) -> int:
+    """Pass 2: stream and write rows using fixed headers. Missing values -> empty string."""
+    rows = 0
+    with out_csv.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=headers)
+        writer.writeheader()
+        for rec in stream_records(path):
+            flat = flatten(rec)
+            row = {h: ("" if flat.get(h) is None else str(flat.get(h))) for h in headers}
+            writer.writerow(row)
+            rows += 1
+    return rows
+
+def csv_to_xlsx_multisheet(csv_path: Path, xlsx_path: Path,
+                           base_sheet: str = EXCEL_BASE_SHEET,
+                           max_rows: int = EXCEL_MAX_ROWS,
+                           chunksize: int = CSV_CHUNKSIZE) -> int:
+    """
+    Write the entire CSV to Excel across multiple sheets:
+      Data, Data_2, Data_3, ...
+    Each sheet carries the header. Never exceeds max_rows per sheet.
+    Returns total rows written.
+    """
+    total_written = 0
+    sheet_idx = 1
+    rows_on_current_sheet = 0
+
+    with pd.ExcelWriter(xlsx_path, engine="openpyxl") as writer:
+        for chunk in pd.read_csv(csv_path, chunksize=chunksize, dtype=str, encoding="utf-8"):
+            # If this chunk doesn't fit on the current sheet, split it.
+            start = 0
+            while start < len(chunk):
+                remaining = max_rows - rows_on_current_sheet
+                take = min(remaining, len(chunk) - start)
+                part = chunk.iloc[start:start+take]
+
+                sheet_name = base_sheet if sheet_idx == 1 else f"{base_sheet}_{sheet_idx}"
+                # Write header iff this is the first write on a new sheet
+                write_header = (rows_on_current_sheet == 0)
+                part.to_excel(writer, sheet_name=sheet_name, index=False, header=write_header,
+                              startrow=(0 if write_header else rows_on_current_sheet + 1))
+
+                rows_on_current_sheet += len(part)
+                total_written += len(part)
+                start += take
+
+                # If current sheet is full, move to the next one
+                if rows_on_current_sheet >= max_rows:
+                    sheet_idx += 1
+                    rows_on_current_sheet = 0
+
+    return total_written
+
+def write_mapping_sheet(xlsx_path: Path, mapping: Dict[str, List[str]]):
+    """Append a ColumnMapping sheet so you can see any duplicate handling."""
+    rows = [{"ExcelColumn": uniq, "RelatedNames": ", ".join(group)}
+            for uniq, group in mapping.items()]
+    df = pd.DataFrame(rows)
+    with pd.ExcelWriter(xlsx_path, engine="openpyxl", mode="a", if_sheet_exists="replace") as writer:
+        df.to_excel(writer, sheet_name="ColumnMapping", index=False)
+
+if __name__ == "__main__":
+    if not JSON_PATH.exists():
+        raise FileNotFoundError(f"File not found: {JSON_PATH}")
+
+    # Pass 1: discover full header set
+    headers, mapping = discover_headers_and_collisions(JSON_PATH)
+    if not headers:
+        raise SystemExit("No columns discovered—check ARRAY_PATH or the JSON structure.")
+
+    # Pass 2: write CSV deterministically
+    rows = write_csv(JSON_PATH, headers, OUT_CSV)
+    print(f"Wrote CSV with {rows:,} rows and {len(headers):,} columns: {OUT_CSV}")
+
+    # Pass 3: convert to Excel across multiple sheets
+    total = csv_to_xlsx_multisheet(OUT_CSV, OUT_XLSX,
+                                   base_sheet=EXCEL_BASE_SHEET,
+                                   max_rows=EXCEL_MAX_ROWS,
+                                   chunksize=CSV_CHUNKSIZE)
+    print(f"Wrote Excel ({total:,} rows) -> {OUT_XLSX}")
+
+    # Mapping sheet (helpful if anything was suffixed)
+    write_mapping_sheet(OUT_XLSX, mapping)
+    print("Added ColumnMapping sheet to document.")
